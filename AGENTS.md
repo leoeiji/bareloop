@@ -141,6 +141,23 @@ Beyond the rules above, what "well commented" means here:
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-12** - Agent loop. `Agent::with_tools(ToolRegistry)` attaches
+  tools (an optional collaborator, hence `with_*`); without it the agent makes
+  one model call per `run`, as before. `run` repeats model call, then tool
+  execution, until the reply has no tool calls (it stops on the presence of
+  calls, not on `finish_reason`). Calls of one reply run sequentially in the
+  model's order; parallel execution is deferred. `AgentConfig::max_iterations`
+  (default 10) caps model calls per `run` and is a plain `u32`, not an
+  `Option`: an unbounded loop against a paid API is too easy to write by
+  accident. Coding agents will need a higher value, and for long runs
+  context size, not the iteration count, becomes the real limit (compaction,
+  truncating tool output and external notes are future layers). Any failure
+  (`Model` or `MaxIterations`) truncates the history back to its length before
+  the `run`, so no assistant tool-call turn is left without its results; tools
+  already executed are not undone. `run` still returns only the final
+  `Completion`. *Why:* the loop is the smallest thing that makes an agent more
+  than a chat, and all-or-nothing history keeps it valid for providers.
+
 - **2026-12-12** - Tool layer (`bareloop::tool`): `Tool` trait plus
   `ToolRegistry`. Unlike `Model`, `Tool` is object-safe (a registry stores
   different tool types side by side), so `call` returns a boxed future
@@ -152,9 +169,7 @@ Newest first. Each entry: date, decision, and why.
   for now). Arguments are not validated against the JSON Schema (no validator
   dependency); tools read them with `parse_arguments` into a typed struct and
   let `serde` reject mismatches. Duplicate tool names are rejected at
-  registration. Planned next: the agent loop with `AgentConfig::max_iterations`
-  (default 10, a safety brake; coding agents will need a higher value, and
-  context management becomes the real limit for long runs). *Why:* keep
+  registration. *Why:* keep
   recoverable model mistakes inside the conversation, and keep the layer free
   of dependencies.
 
