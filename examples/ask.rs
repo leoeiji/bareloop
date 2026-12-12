@@ -12,9 +12,7 @@
 
 use std::process::ExitCode;
 
-use bareloop::model::{
-    CompletionRequest, Message, Model, providers::openai_compatible::OpenAiCompatibleModel,
-};
+use bareloop::model::{CompletionRequest, Message, Model, providers::OpenAiCompatibleModel};
 
 #[tokio::main]
 async fn main() -> ExitCode {

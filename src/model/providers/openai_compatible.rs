@@ -23,7 +23,7 @@
 //!
 //! ```no_run
 //! use bareloop::model::{
-//!     CompletionRequest, Message, Model, providers::openai_compatible::OpenAiCompatibleModel,
+//!     CompletionRequest, Message, Model, providers::OpenAiCompatibleModel,
 //! };
 //!
 //! # async fn run() -> Result<(), bareloop::model::ModelError> {

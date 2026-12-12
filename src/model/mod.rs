@@ -24,7 +24,7 @@
 //! - `tool_arguments`: parsing the arguments a model wrote for a tool call.
 //! - `error`: [`ModelError`], shared by all adapters.
 //! - [`providers`]: adapters for concrete providers, such as
-//!   `providers::openai_compatible` for any OpenAI-style Chat Completions
+//!   `providers::OpenAiCompatibleModel` for any OpenAI-style Chat Completions
 //!   server (OpenAI, Ollama, vLLM, ...).
 //!
 //! Adapters keep the translation in pure functions (build the request body,
