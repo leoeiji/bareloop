@@ -1,0 +1,117 @@
+# AGENTS.md
+
+Guidance for humans and AI coding agents working on **bareloop**.
+
+> **This is a living document.** Whenever we make a decision that a future
+> contributor (human or agent) would otherwise have to rediscover — a
+> convention, a trade-off, a rejected alternative — record it here in the same
+> change that introduces it. If something in this file is out of date, fixing
+> it is part of the task, not a follow-up.
+
+## Project
+
+bareloop is a study project for learning AI engineering from first principles,
+built to be useful to others as well. Everything is written in **Rust**, and all
+code, comments, docs and commit messages are in **English**.
+
+The guiding rule: **build the AI engineering pieces ourselves.** No LLM SDKs,
+agent frameworks, prompt/RAG libraries, tokenizer crates, vector databases or
+similar. If the point of a component is to learn how it works, we write it.
+
+General-purpose infrastructure crates (e.g. serialization, async runtime, HTTP,
+CLI parsing, error handling) are allowed when writing them ourselves would teach
+nothing about AI engineering. Every new dependency needs a one-line
+justification in the [Decision log](#decision-log).
+
+## Coding style
+
+### General
+
+- Rust **2024 edition**, stable toolchain only. No nightly features.
+- Code must pass, with zero warnings:
+  - `cargo fmt --all --check`
+  - `cargo clippy --all-targets --all-features -- -D warnings`
+  - `cargo test --all`
+- Prefer clarity over cleverness. This is a learning codebase: a reader should
+  be able to follow the idea without already knowing it.
+- Small, focused modules. One concept per module; split a file when it starts
+  mixing concerns, not at an arbitrary line count.
+- Keep public APIs minimal. Default to private; use `pub(crate)` before `pub`.
+
+### Naming
+
+- Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html):
+  `snake_case` for items and modules, `UpperCamelCase` for types and traits,
+  `SCREAMING_SNAKE_CASE` for constants.
+- Use domain names, not abbreviations: `message`, `tool_call`, `completion` —
+  not `msg`, `tc`, `cmpl`. Common short forms (`id`, `url`, `io`) are fine.
+- Conversion methods follow the `as_` / `to_` / `into_` conventions.
+
+### Types and design
+
+- Make invalid states unrepresentable: prefer enums and newtypes over strings,
+  booleans and loosely related `Option`s.
+- Parse, don't validate: convert untrusted input (API responses, config, user
+  input) into typed values at the boundary, then work with the typed values.
+- Prefer composition and traits over deep generic machinery. Introduce a trait
+  when there is a second implementation (or a test double), not before.
+- Avoid `clone()` as a way to silence the borrow checker; restructure first.
+
+### Errors
+
+- Library code returns `Result` with a typed error enum per module or crate.
+  No `unwrap()` / `expect()` outside tests, except for invariants that are
+  provably impossible to violate — and then `expect("reason it cannot fail")`.
+- No `panic!` for recoverable conditions.
+- Error messages are lowercase, without trailing punctuation, and say what
+  failed (`"failed to parse tool call arguments"`).
+
+### Unsafe
+
+- `unsafe` is forbidden (`#![forbid(unsafe_code)]`) unless a decision log entry
+  says otherwise for a specific module.
+
+### Documentation and comments
+
+- Every public item has a `///` doc comment. Module-level `//!` docs explain
+  the concept the module implements — this is where the "AI engineering"
+  learning gets written down.
+- Comments explain *why*, not *what*. If code needs a comment to explain what
+  it does, consider renaming or restructuring first.
+- Link to the paper, spec or article an implementation is based on.
+
+### Tests
+
+- Unit tests live next to the code in a `#[cfg(test)] mod tests`.
+- Integration tests go in `tests/`.
+- Tests must be deterministic and must not hit the network. Anything that
+  talks to a model provider goes behind a trait so it can be replaced by a fake.
+- Test names describe behavior: `returns_error_when_tool_is_unknown`.
+
+### Commits
+
+- [Conventional Commits](https://www.conventionalcommits.org/):
+  `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`.
+- Imperative mood, subject line ≤ 72 characters.
+- One logical change per commit.
+
+## Working on this repo (for agents)
+
+- Read this file before starting. Follow it over your own defaults.
+- Run fmt, clippy and tests before declaring a task done.
+- Do not add a dependency without asking and recording it in the decision log.
+- When you make or learn about a decision worth keeping, update this file in
+  the same change.
+
+## Decision log
+
+Newest first. Each entry: date, decision, and why.
+
+- **2026-12-11** - No third-party AI engineering dependencies; general-purpose
+  infrastructure crates allowed with justification. *Why:* the project exists
+  to learn how these components work.
+- **2026-12-11** - Rust (2024 edition, stable), English throughout. *Why:*
+  project goal; a single language keeps the codebase coherent and shareable.
+- **2026-12-11** - `AGENTS.md` is the single source of truth for conventions;
+  `CLAUDE.md` only imports it. *Why:* one place to keep updated, readable by
+  any coding agent.
