@@ -57,6 +57,17 @@ justification in the [Decision log](#decision-log).
   when there is a second implementation (or a test double), not before.
 - Avoid `clone()` as a way to silence the borrow checker; restructure first.
 
+### Construction and configuration
+
+- Configuration is passed at construction as a plain struct with public fields
+  and `Default` (`AgentConfig { system_prompt: .., ..AgentConfig::default() }`),
+  not through builder chains. `with_*` methods are reserved for an optional
+  collaborator that does not belong in a config struct (e.g.
+  `OpenAiCompatibleModel::with_api_key`, a secret).
+- Public types are re-exported from the module that owns the concept
+  (`bareloop::agent::{Agent, AgentConfig}`); submodules stay private so callers
+  never name `agent::config::AgentConfig`.
+
 ### Errors
 
 - Library code returns `Result` with a typed error enum per module or crate.
@@ -129,6 +140,20 @@ Beyond the rules above, what "well commented" means here:
 ## Decision log
 
 Newest first. Each entry: date, decision, and why.
+
+- **2026-12-11** - First agent layer: `Agent<M: Model>` owns a model and the
+  conversation history; `Agent::run(input)` is one model round trip that
+  appends the user and assistant turns. The history is private and read-only
+  from outside, and the system prompt lives in `AgentConfig` and is prepended
+  per request, so it can never be duplicated or misplaced. A failed `run` pops
+  the user message, leaving the history as it was (no two user turns in a
+  row). No tools at this layer: an assistant tool-call turn must be followed
+  by tool results, so offering tools without executing them would produce
+  histories providers reject; the agent loop adds them. Config is a struct,
+  not builder chains (see Construction and configuration). `OpenAiCompatibleModel`
+  is re-exported as `model::providers::OpenAiCompatibleModel` and its module is
+  private. *Why:* keep the first layer small and its invariants enforced by
+  types; short import paths.
 
 - **2026-12-11** - Tool calling at the model layer. `Message` is an enum
   (`System`, `User`, `Assistant(AssistantMessage)`, `Tool`) and `Role` is gone;

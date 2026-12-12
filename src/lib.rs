@@ -4,7 +4,9 @@
 //! implements one concept and documents it in its `//!` header:
 //!
 //! - [`model`]: talking to LLM providers through provider-neutral types.
+//! - [`agent`]: a model plus the conversation history it needs to remember.
 
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod model;
