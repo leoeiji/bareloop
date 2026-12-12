@@ -39,7 +39,7 @@ async fn main() -> ExitCode {
 
     match model.complete(&request).await {
         Ok(completion) => {
-            println!("{}", completion.message.content);
+            println!("{}", completion.message.text());
             ExitCode::SUCCESS
         }
         Err(error) => {

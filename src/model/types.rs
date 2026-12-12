@@ -3,47 +3,108 @@
 //! These types model *what a conversation is*, not how any one provider
 //! encodes it. Adapters convert to and from provider JSON at the boundary.
 
-/// Who authored a [`Message`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Instructions that frame the whole conversation.
-    System,
-    /// The human (or program) talking to the model.
-    User,
-    /// The model itself.
-    Assistant,
-}
+use super::{ToolCall, ToolDefinition};
 
 /// One turn of a conversation.
+///
+/// An enum rather than a `role` plus a `content` string: each kind of turn
+/// carries exactly the data it can have. Only an assistant turn can contain
+/// tool calls, and only a tool turn points back at the call it answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    /// Who wrote the message.
-    pub role: Role,
-    /// The text of the message.
-    pub content: String,
+pub enum Message {
+    /// Instructions that frame the whole conversation.
+    System {
+        /// The instructions.
+        content: String,
+    },
+    /// The human (or program) talking to the model.
+    User {
+        /// The text of the message.
+        content: String,
+    },
+    /// The model itself.
+    Assistant(AssistantMessage),
+    /// The result of running a tool the assistant asked for.
+    Tool {
+        /// The [`ToolCall::id`] this message answers.
+        tool_call_id: String,
+        /// What the tool returned, or why it failed, as text for the model.
+        content: String,
+    },
 }
 
 impl Message {
     /// Creates a system message.
     pub fn system(content: impl Into<String>) -> Self {
-        Self::new(Role::System, content)
+        Self::System {
+            content: content.into(),
+        }
     }
 
     /// Creates a user message.
     pub fn user(content: impl Into<String>) -> Self {
-        Self::new(Role::User, content)
-    }
-
-    /// Creates an assistant message.
-    pub fn assistant(content: impl Into<String>) -> Self {
-        Self::new(Role::Assistant, content)
-    }
-
-    fn new(role: Role, content: impl Into<String>) -> Self {
-        Self {
-            role,
+        Self::User {
             content: content.into(),
         }
+    }
+
+    /// Creates a plain-text assistant message.
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::Assistant(AssistantMessage::from_text(content))
+    }
+
+    /// Creates the result of a tool call.
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::Tool {
+            tool_call_id: tool_call_id.into(),
+            content: content.into(),
+        }
+    }
+
+    /// The text of the message, if it has any.
+    ///
+    /// Only an assistant message can lack text (when it consists of tool calls
+    /// alone).
+    pub fn content(&self) -> Option<&str> {
+        match self {
+            Self::System { content } | Self::User { content } | Self::Tool { content, .. } => {
+                Some(content)
+            }
+            Self::Assistant(message) => message.content.as_deref(),
+        }
+    }
+}
+
+impl From<AssistantMessage> for Message {
+    fn from(message: AssistantMessage) -> Self {
+        Self::Assistant(message)
+    }
+}
+
+/// What the model said in one turn: text, tool calls, or both.
+///
+/// It is a type of its own (and not just `Message::Assistant { .. }`) so that
+/// a [`Completion`] can only ever hold an assistant message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssistantMessage {
+    /// The generated text; `None` when the model only asked for tool calls.
+    pub content: Option<String>,
+    /// Tools the model wants run, in the order it asked for them.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl AssistantMessage {
+    /// Creates a message with text and no tool calls.
+    pub fn from_text(content: impl Into<String>) -> Self {
+        Self {
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// The generated text, or `""` if there is none.
+    pub fn text(&self) -> &str {
+        self.content.as_deref().unwrap_or_default()
     }
 }
 
@@ -62,6 +123,8 @@ pub struct CompletionRequest {
     /// Lower values make output more deterministic. Some models only accept
     /// their default and will reject an explicit value.
     pub temperature: Option<f32>,
+    /// Tools the model may call; none are offered if empty.
+    pub tools: Vec<ToolDefinition>,
 }
 
 impl CompletionRequest {
@@ -83,6 +146,8 @@ pub enum FinishReason {
     Length,
     /// The provider's content filter interrupted the reply.
     ContentFilter,
+    /// The model stopped to ask for tool calls.
+    ToolCalls,
     /// A reason this crate does not model yet, kept verbatim.
     Other(String),
 }
@@ -103,7 +168,7 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
     /// The generated assistant message.
-    pub message: Message,
+    pub message: AssistantMessage,
     /// Why generation ended.
     pub finish_reason: FinishReason,
     /// Token usage, if the provider reported it.
@@ -115,15 +180,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn message_constructors_set_the_matching_role() {
-        assert_eq!(Message::system("a").role, Role::System);
-        assert_eq!(Message::user("a").role, Role::User);
-        assert_eq!(Message::assistant("a").role, Role::Assistant);
+    fn message_constructors_build_the_matching_variant() {
+        assert!(matches!(Message::system("a"), Message::System { .. }));
+        assert!(matches!(Message::user("a"), Message::User { .. }));
+        assert!(matches!(Message::assistant("a"), Message::Assistant(_)));
+        assert!(matches!(Message::tool("id", "a"), Message::Tool { .. }));
     }
 
     #[test]
-    fn message_constructors_keep_the_content() {
-        assert_eq!(Message::user("hello").content, "hello");
+    fn content_returns_the_text_of_every_kind_of_message() {
+        assert_eq!(Message::system("s").content(), Some("s"));
+        assert_eq!(Message::user("u").content(), Some("u"));
+        assert_eq!(Message::assistant("a").content(), Some("a"));
+        assert_eq!(Message::tool("id", "t").content(), Some("t"));
+    }
+
+    #[test]
+    fn content_is_none_for_an_assistant_message_with_only_tool_calls() {
+        let message = Message::from(AssistantMessage::default());
+        assert_eq!(message.content(), None);
+    }
+
+    #[test]
+    fn tool_message_keeps_the_id_of_the_call_it_answers() {
+        assert!(matches!(
+            Message::tool("call_1", "ok"),
+            Message::Tool { tool_call_id, .. } if tool_call_id == "call_1"
+        ));
+    }
+
+    #[test]
+    fn assistant_text_is_empty_when_there_is_no_content() {
+        assert_eq!(AssistantMessage::default().text(), "");
+        assert_eq!(AssistantMessage::from_text("hi").text(), "hi");
     }
 
     #[test]
@@ -132,5 +221,6 @@ mod tests {
         assert_eq!(request.messages.len(), 1);
         assert_eq!(request.max_tokens, None);
         assert_eq!(request.temperature, None);
+        assert!(request.tools.is_empty());
     }
 }

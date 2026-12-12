@@ -8,6 +8,11 @@
 //! ([`Message`], [`CompletionRequest`], [`Completion`]) and let each adapter
 //! translate to and from its provider's wire format.
 //!
+//! Models can also ask for *tools* to be run (see the `tool` module docs for
+//! the idea). This layer only carries those requests and their results; it
+//! never runs a tool. Deciding whether to run it and call the model again is
+//! the job of whatever sits above, such as an agent loop.
+//!
 //! Everything above this layer (agents, evaluation, ...) depends only on the
 //! [`Model`] trait, so swapping providers, or using a fake in tests, never
 //! touches that code.
@@ -15,6 +20,8 @@
 //! # Layout
 //!
 //! - `types`: the neutral vocabulary.
+//! - `tool`: tool definitions and tool calls.
+//! - `tool_arguments`: parsing the arguments a model wrote for a tool call.
 //! - `error`: [`ModelError`], shared by all adapters.
 //! - [`openai_compatible`]: an adapter for any OpenAI-style Chat Completions
 //!   server (OpenAI, Ollama, vLLM, ...).
@@ -24,10 +31,14 @@
 
 mod error;
 pub mod openai_compatible;
+mod tool;
+mod tool_arguments;
 mod types;
 
 pub use error::ModelError;
-pub use types::{Completion, CompletionRequest, FinishReason, Message, Role, Usage};
+pub use tool::{ToolCall, ToolDefinition};
+pub use tool_arguments::ToolArguments;
+pub use types::{AssistantMessage, Completion, CompletionRequest, FinishReason, Message, Usage};
 
 use std::future::Future;
 
@@ -59,9 +70,9 @@ mod tests {
 
     impl Model for ShoutingModel {
         async fn complete(&self, request: &CompletionRequest) -> Result<Completion, ModelError> {
-            let last = request.messages.last().map_or("", |m| m.content.as_str());
+            let last = request.messages.last().and_then(Message::content);
             Ok(Completion {
-                message: Message::assistant(last.to_uppercase()),
+                message: AssistantMessage::from_text(last.unwrap_or_default().to_uppercase()),
                 finish_reason: FinishReason::Stop,
                 usage: None,
             })
@@ -71,7 +82,7 @@ mod tests {
     /// Code written against the trait, like an agent loop will be.
     async fn ask(model: &impl Model, prompt: &str) -> Result<String, ModelError> {
         let request = CompletionRequest::new(vec![Message::user(prompt)]);
-        Ok(model.complete(&request).await?.message.content)
+        Ok(model.complete(&request).await?.message.text().to_owned())
     }
 
     #[tokio::test]

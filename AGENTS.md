@@ -130,6 +130,20 @@ Beyond the rules above, what "well commented" means here:
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-11** - Tool calling at the model layer. `Message` is an enum
+  (`System`, `User`, `Assistant(AssistantMessage)`, `Tool`) and `Role` is gone;
+  `Completion` holds an `AssistantMessage`, so it cannot hold a user turn.
+  Tool-call arguments are parsed at the adapter boundary into `ToolArguments`
+  (`Valid(Map)` or `Invalid { raw, error }`), in their own module. Parsing never
+  fails, because malformed JSON from small models is common and an agent
+  should be able to feed the error back to the model instead of dying. Invalid
+  arguments keep their raw text so the history is echoed to the provider
+  unchanged. Adapters set `FinishReason::ToolCalls` whenever tool calls are
+  present and the server said `stop` (Ollama/vLLM quirk). `Model::complete`
+  stays a single round trip: whether to run tools and call again belongs to the
+  agent loop, not to this layer. *Why:* make invalid states unrepresentable and
+  keep the provider layer free of agent policy.
+
 - **2026-12-11** - Runnable demos live in `examples/`, not `src/main.rs`; the
   package is a library. *Why:* the value is the reusable code, and examples
   double as executable documentation.
@@ -138,7 +152,7 @@ Newest first. Each entry: date, decision, and why.
   `async fn`-style method (not object-safe; use generics). Adapters keep wire
   translation in pure functions so tests never touch the network. First
   adapter: `OpenAiCompatibleModel`, for any server speaking the OpenAI Chat
-  Completions format (text only, no tools or streaming yet). The base URL is
+  Completions format (text and tool calling; no streaming yet). The base URL is
   always supplied by the caller and the API key is optional; no vendor URL is
   hard-coded. Vendor-specific extensions get their own adapter. *Why:* the
   project targets any OpenAI-like API, and local servers need no key.
