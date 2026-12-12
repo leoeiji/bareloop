@@ -13,7 +13,7 @@
 use std::process::ExitCode;
 
 use bareloop::model::{
-    CompletionRequest, Message, Model, openai_compatible::OpenAiCompatibleModel,
+    CompletionRequest, Message, Model, providers::openai_compatible::OpenAiCompatibleModel,
 };
 
 #[tokio::main]

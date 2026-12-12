@@ -23,7 +23,7 @@
 //!
 //! ```no_run
 //! use bareloop::model::{
-//!     CompletionRequest, Message, Model, openai_compatible::OpenAiCompatibleModel,
+//!     CompletionRequest, Message, Model, providers::openai_compatible::OpenAiCompatibleModel,
 //! };
 //!
 //! # async fn run() -> Result<(), bareloop::model::ModelError> {
@@ -43,7 +43,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
+use crate::model::{
     AssistantMessage, Completion, CompletionRequest, FinishReason, Message, Model, ModelError,
     ToolArguments, ToolCall, ToolDefinition, Usage,
 };

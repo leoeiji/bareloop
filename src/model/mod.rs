@@ -23,14 +23,15 @@
 //! - `tool`: tool definitions and tool calls.
 //! - `tool_arguments`: parsing the arguments a model wrote for a tool call.
 //! - `error`: [`ModelError`], shared by all adapters.
-//! - [`openai_compatible`]: an adapter for any OpenAI-style Chat Completions
+//! - [`providers`]: adapters for concrete providers, such as
+//!   `providers::openai_compatible` for any OpenAI-style Chat Completions
 //!   server (OpenAI, Ollama, vLLM, ...).
 //!
 //! Adapters keep the translation in pure functions (build the request body,
 //! interpret the response) so it can be tested without the network.
 
 mod error;
-pub mod openai_compatible;
+pub mod providers;
 mod tool;
 mod tool_arguments;
 mod types;

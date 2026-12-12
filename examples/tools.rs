@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use bareloop::model::{
     CompletionRequest, Message, Model, ToolArguments, ToolDefinition,
-    openai_compatible::OpenAiCompatibleModel,
+    providers::openai_compatible::OpenAiCompatibleModel,
 };
 use serde_json::json;
 
