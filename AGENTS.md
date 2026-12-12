@@ -80,12 +80,35 @@ justification in the [Decision log](#decision-log).
   it does, consider renaming or restructuring first.
 - Link to the paper, spec or article an implementation is based on.
 
+### Comments and docs in practice
+
+Beyond the rules above, what "well commented" means here:
+
+- Every module opens with `//!` docs covering **the concept** (what problem it
+  solves, how the idea works), then a short layout section when it has
+  submodules. A newcomer should learn the idea from the docs before the code.
+- Public functions that can fail have a `# Errors` section; entry points of a
+  module get a `no_run` doc example so the docs stay compiling.
+- Add a short comment wherever the code does something surprising: a provider
+  quirk, a deliberate omission, an ordering that matters. Name the provider
+  behavior being worked around.
+- Mark private "wire" types (mirrors of external JSON) as such, and keep them
+  separate from the neutral domain types.
+- Do not narrate the obvious (`// create the client`). If a comment restates
+  the next line, delete it.
+
 ### Tests
 
 - Unit tests live next to the code in a `#[cfg(test)] mod tests`.
 - Integration tests go in `tests/`.
 - Tests must be deterministic and must not hit the network. Anything that
   talks to a model provider goes behind a trait so it can be replaced by a fake.
+- Every new module ships with its tests in the same change; no "tests later".
+- Keep I/O at the edge: put parsing and building in pure functions and test
+  those directly. Use a small test double of the trait (see `model::tests`)
+  for code that consumes a provider.
+- Cover the failure paths (bad status, malformed body, empty/missing fields),
+  not just the happy path.
 - Test names describe behavior: `returns_error_when_tool_is_unknown`.
 
 ### Commits
@@ -107,6 +130,21 @@ justification in the [Decision log](#decision-log).
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-11** - Runnable demos live in `examples/`, not `src/main.rs`; the
+  package is a library. *Why:* the value is the reusable code, and examples
+  double as executable documentation.
+- **2026-12-11** - Model adapters: provider-neutral types (`Message`,
+  `CompletionRequest`, `Completion`) plus a `Model` trait with a native
+  `async fn`-style method (not object-safe; use generics). Adapters keep wire
+  translation in pure functions so tests never touch the network. First
+  adapter: `OpenAiCompatibleModel`, for any server speaking the OpenAI Chat
+  Completions format (text only, no tools or streaming yet). The base URL is
+  always supplied by the caller and the API key is optional; no vendor URL is
+  hard-coded. Vendor-specific extensions get their own adapter. *Why:* the
+  project targets any OpenAI-like API, and local servers need no key.
+- **2026-12-11** - Dependencies: `tokio` (async runtime), `reqwest` (HTTP +
+  TLS), `serde` / `serde_json` (wire formats), `thiserror` (typed errors).
+  *Why:* general-purpose infrastructure; none of them implement AI logic.
 - **2026-12-11** - No third-party AI engineering dependencies; general-purpose
   infrastructure crates allowed with justification. *Why:* the project exists
   to learn how these components work.
