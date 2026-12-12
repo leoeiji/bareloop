@@ -141,6 +141,23 @@ Beyond the rules above, what "well commented" means here:
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-12** - Tool layer (`bareloop::tool`): `Tool` trait plus
+  `ToolRegistry`. Unlike `Model`, `Tool` is object-safe (a registry stores
+  different tool types side by side), so `call` returns a boxed future
+  (`ToolFuture`) written by hand instead of pulling in `async-trait`. A
+  `ToolError` is always recoverable: it is shown to the model as the tool's
+  result, never ends the run. `ToolRegistry::execute` never fails either:
+  unknown tool, invalid arguments and tool errors all become a `Message::Tool`
+  starting with `error:`, as plain text (no `is_error` flag on `Message::Tool`
+  for now). Arguments are not validated against the JSON Schema (no validator
+  dependency); tools read them with `parse_arguments` into a typed struct and
+  let `serde` reject mismatches. Duplicate tool names are rejected at
+  registration. Planned next: the agent loop with `AgentConfig::max_iterations`
+  (default 10, a safety brake; coding agents will need a higher value, and
+  context management becomes the real limit for long runs). *Why:* keep
+  recoverable model mistakes inside the conversation, and keep the layer free
+  of dependencies.
+
 - **2026-12-11** - First agent layer: `Agent<M: Model>` owns a model and the
   conversation history; `Agent::run(input)` is one model round trip that
   appends the user and assistant turns. The history is private and read-only
