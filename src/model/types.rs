@@ -122,7 +122,20 @@ pub struct CompletionRequest {
     ///
     /// Lower values make output more deterministic. Some models only accept
     /// their default and will reject an explicit value.
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
+    /// Nucleus sampling cutoff in `(0.0, 1.0]`; the provider default applies
+    /// if `None`.
+    ///
+    /// Keeps only the smallest set of tokens whose probabilities sum to at
+    /// least `top_p`. Usually tuned instead of `temperature`, not alongside
+    /// it.
+    pub top_p: Option<f64>,
+    /// Restricts sampling to the `k` most likely next tokens; the provider
+    /// default applies if `None`.
+    ///
+    /// Not part of the official OpenAI Chat Completions API: servers that
+    /// reject unknown fields will return an error if this is set.
+    pub top_k: Option<u32>,
     /// Tools the model may call; none are offered if empty.
     pub tools: Vec<ToolDefinition>,
 }
@@ -221,6 +234,8 @@ mod tests {
         assert_eq!(request.messages.len(), 1);
         assert_eq!(request.max_tokens, None);
         assert_eq!(request.temperature, None);
+        assert_eq!(request.top_p, None);
+        assert_eq!(request.top_k, None);
         assert!(request.tools.is_empty());
     }
 }

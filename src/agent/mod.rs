@@ -175,6 +175,8 @@ impl<M: Model> Agent<M> {
             messages,
             max_tokens: self.config.max_tokens,
             temperature: self.config.temperature,
+            top_p: self.config.top_p,
+            top_k: self.config.top_k,
             tools: self.tools.definitions(),
         }
     }
@@ -307,6 +309,8 @@ mod tests {
         let config = AgentConfig {
             max_tokens: Some(64),
             temperature: Some(0.2),
+            top_p: Some(0.85),
+            top_k: Some(20),
             ..AgentConfig::default()
         };
         let mut agent = Agent::new(&model, config);
@@ -316,6 +320,8 @@ mod tests {
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests[0].max_tokens, Some(64));
         assert_eq!(requests[0].temperature, Some(0.2));
+        assert_eq!(requests[0].top_p, Some(0.85));
+        assert_eq!(requests[0].top_k, Some(20));
         assert!(requests[0].tools.is_empty());
     }
 

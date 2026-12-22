@@ -137,7 +137,14 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    // Not in the official OpenAI spec; supported by compatible servers such as
+    // vLLM, llama.cpp, Ollama and OpenRouter. Omitted when `None` so strict
+    // servers never see it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
 }
 
 /// One message, tagged by its `role` the way the provider expects.
@@ -199,6 +206,8 @@ impl<'a> WireRequest<'a> {
             tools: request.tools.iter().map(WireTool::from).collect(),
             max_completion_tokens: request.max_tokens,
             temperature: request.temperature,
+            top_p: request.top_p,
+            top_k: request.top_k,
         }
     }
 }
@@ -408,11 +417,15 @@ mod tests {
             messages: vec![Message::user("hi")],
             max_tokens: Some(16),
             temperature: Some(0.5),
+            top_p: Some(0.9),
+            top_k: Some(40),
             tools: Vec::new(),
         };
         let body = serde_json::to_value(WireRequest::new("gpt-test", &request)).unwrap();
         assert_eq!(body["max_completion_tokens"], 16);
         assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["top_k"], 40);
     }
 
     #[test]

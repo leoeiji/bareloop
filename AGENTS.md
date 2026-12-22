@@ -141,6 +141,18 @@ Beyond the rules above, what "well commented" means here:
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-22** - Sampling controls (`top_p`, `top_k`) alongside the existing
+  `temperature`. Kept as flat `Option` fields on both `CompletionRequest` and
+  `AgentConfig` instead of introducing a new wrapper struct. `temperature` and
+  `top_p` use `Option<f64>` so values like `0.9` serialize cleanly to JSON
+  without `f32` rounding noise. `top_k: Option<u32>` is not part of the official
+  OpenAI Chat Completions spec, so `OpenAiCompatibleModel` omits it when `None`
+  and forwards it verbatim when `Some` (for servers that accept it, such as
+  vLLM, llama.cpp, Ollama and OpenRouter). No client-side range validation is
+  added. *Why:* match the existing `max_tokens`/`temperature` pattern with the
+  smallest change, keep JSON output exact, and keep strict OpenAI servers
+  working when `top_k` is unset.
+
 - **2026-12-12** - Agent loop. `Agent::with_tools(ToolRegistry)` attaches
   tools (an optional collaborator, hence `with_*`); without it the agent makes
   one model call per `run`, as before. `run` repeats model call, then tool

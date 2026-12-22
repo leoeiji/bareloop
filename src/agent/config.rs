@@ -21,7 +21,13 @@ pub struct AgentConfig {
     /// if `None`.
     pub max_tokens: Option<u32>,
     /// Sampling temperature; the provider default applies if `None`.
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
+    /// Nucleus sampling cutoff; the provider default applies if `None`.
+    pub top_p: Option<f64>,
+    /// Top-k sampling limit; the provider default applies if `None`.
+    ///
+    /// Not part of the official OpenAI Chat Completions API.
+    pub top_k: Option<u32>,
     /// Upper bound on model calls in one [`run`](super::Agent::run).
     ///
     /// A safety brake: an agent that keeps asking for tools would otherwise
@@ -39,6 +45,8 @@ impl Default for AgentConfig {
             system_prompt: None,
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            top_k: None,
             max_iterations: DEFAULT_MAX_ITERATIONS,
         }
     }
@@ -55,5 +63,7 @@ mod tests {
         assert_eq!(config.system_prompt, None);
         assert_eq!(config.max_tokens, None);
         assert_eq!(config.temperature, None);
+        assert_eq!(config.top_p, None);
+        assert_eq!(config.top_k, None);
     }
 }
