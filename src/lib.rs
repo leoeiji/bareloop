@@ -1,6 +1,6 @@
 //! bareloop: AI engineering pieces built from first principles.
 //!
-//! The crate is a library; runnable demos live in `examples/`. Each module
+//! The crate is a library; live integration tests live in `tests/`. Each module
 //! implements one concept and documents it in its `//!` header:
 //!
 //! - [`model`]: talking to LLM providers through provider-neutral types.

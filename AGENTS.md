@@ -141,6 +141,19 @@ Beyond the rules above, what "well commented" means here:
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-22** - Replaced `examples/` with layered integration tests in
+  `tests/` (`tests/common/mod.rs`, `tests/model.rs`, `tests/agent.rs`). Live
+  tests are marked `#[ignore]` so `cargo test --all` stays offline and
+  deterministic, and run per layer (`cargo test --test model -- --ignored`,
+  `cargo test --test agent -- --ignored`) or all together
+  (`cargo test --tests -- --ignored`). Configuration comes from process
+  environment variables or a gitignored `.env` file (documented in
+  `.env.example`), read directly in `tests/common/mod.rs` with a small
+  pure-Rust parser without `std::env::set_var` (which is `unsafe` in Rust
+  2024). *Why:* exercises the real API with assertions instead of manual CLI
+  demos, lets each layer run independently, avoids adding a dotenv dependency,
+  and keeps parallel test execution safe.
+
 - **2026-12-22** - Streaming at the model layer (`Model::complete_stream` and
   `StreamEvent`). Exposed as a callback (`F: FnMut(StreamEvent) + Send`) that
   still returns the assembled `Completion`, with a default implementation that

@@ -24,6 +24,9 @@ rustc-ice-*.txt
 #.idea/
 
 
+# Local secrets for live integration tests
+.env
+
 # Added by cargo
 
 /target
