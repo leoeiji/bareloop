@@ -9,5 +9,6 @@
 //!   Ollama, vLLM, ...), as [`OpenAiCompatibleModel`].
 
 mod openai_compatible;
+mod sse;
 
 pub use openai_compatible::OpenAiCompatibleModel;

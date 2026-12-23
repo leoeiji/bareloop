@@ -6,7 +6,7 @@
 //! usually do not need one. Provider-specific extras are out of scope here;
 //! they belong in their own adapter.
 //!
-//! Text and tool calling are supported; streaming is not.
+//! Text, tool calling and SSE streaming are supported.
 //!
 //! # How a request travels
 //!
@@ -41,11 +41,14 @@
 //!
 //! [OpenAI Chat Completions]: https://platform.openai.com/docs/api-reference/chat
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::model::providers::sse::SseParser;
 use crate::model::{
     AssistantMessage, Completion, CompletionRequest, FinishReason, Message, Model, ModelError,
-    ToolArguments, ToolCall, ToolDefinition, Usage,
+    StreamEvent, ToolArguments, ToolCall, ToolDefinition, Usage,
 };
 
 /// A chat model served by an OpenAI-compatible server.
@@ -80,8 +83,12 @@ impl OpenAiCompatibleModel {
     }
 
     /// Builds the HTTP request without sending it, so tests can inspect it.
-    fn build_request(&self, request: &CompletionRequest) -> reqwest::Result<reqwest::Request> {
-        let body = WireRequest::new(&self.model, request);
+    fn build_request(
+        &self,
+        request: &CompletionRequest,
+        stream: bool,
+    ) -> reqwest::Result<reqwest::Request> {
+        let body = WireRequest::new(&self.model, request, stream);
         let mut builder = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
@@ -95,7 +102,9 @@ impl OpenAiCompatibleModel {
 
 impl Model for OpenAiCompatibleModel {
     async fn complete(&self, request: &CompletionRequest) -> Result<Completion, ModelError> {
-        let http_request = self.build_request(request).map_err(ModelError::Transport)?;
+        let http_request = self
+            .build_request(request, false)
+            .map_err(ModelError::Transport)?;
         let response = self
             .client
             .execute(http_request)
@@ -107,6 +116,53 @@ impl Model for OpenAiCompatibleModel {
         let status = response.status().as_u16();
         let text = response.text().await.map_err(ModelError::Transport)?;
         interpret_response(status, &text)
+    }
+
+    async fn complete_stream<F>(
+        &self,
+        request: &CompletionRequest,
+        mut on_event: F,
+    ) -> Result<Completion, ModelError>
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let http_request = self
+            .build_request(request, true)
+            .map_err(ModelError::Transport)?;
+        let mut response = self
+            .client
+            .execute(http_request)
+            .await
+            .map_err(ModelError::Transport)?;
+
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = response.text().await.map_err(ModelError::Transport)?;
+            return Err(ModelError::Api {
+                status,
+                message: error_message(&text),
+            });
+        }
+
+        let mut parser = SseParser::new();
+        let mut accumulator = StreamAccumulator::default();
+
+        while let Some(chunk) = response.chunk().await.map_err(ModelError::Transport)? {
+            for data in parser.push(&chunk).map_err(invalid_response_message)? {
+                if data == "[DONE]" {
+                    return accumulator.finish();
+                }
+                accumulator.push_data(&data, &mut on_event)?;
+            }
+        }
+
+        if let Some(data) = parser.finish().map_err(invalid_response_message)?
+            && data != "[DONE]"
+        {
+            accumulator.push_data(&data, &mut on_event)?;
+        }
+
+        accumulator.finish()
     }
 }
 
@@ -145,6 +201,9 @@ struct WireRequest<'a> {
     // servers never see it.
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
+    // Omitted when false to keep non-streaming request bodies unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
 }
 
 /// One message, tagged by its `role` the way the provider expects.
@@ -199,7 +258,7 @@ struct WireFunctionDefinition<'a> {
 }
 
 impl<'a> WireRequest<'a> {
-    fn new(model: &'a str, request: &'a CompletionRequest) -> Self {
+    fn new(model: &'a str, request: &'a CompletionRequest, stream: bool) -> Self {
         Self {
             model,
             messages: request.messages.iter().map(WireMessage::from).collect(),
@@ -208,6 +267,7 @@ impl<'a> WireRequest<'a> {
             temperature: request.temperature,
             top_p: request.top_p,
             top_k: request.top_k,
+            stream,
         }
     }
 }
@@ -314,6 +374,165 @@ struct WireError {
     message: String,
 }
 
+/// One SSE chunk from `POST /chat/completions` with `"stream": true`.
+#[derive(Debug, Deserialize)]
+struct WireStreamChunk {
+    #[serde(default)]
+    choices: Vec<WireStreamChoice>,
+    usage: Option<WireUsage>,
+    // Some providers report mid-stream failures inside an SSE event.
+    error: Option<WireError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStreamChoice {
+    delta: WireDelta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WireDelta {
+    content: Option<String>,
+    refusal: Option<String>,
+    tool_calls: Option<Vec<WireToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    function: Option<WireFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Accumulates SSE chunks into a single [`Completion`].
+#[derive(Debug, Default)]
+struct StreamAccumulator {
+    saw_choice: bool,
+    content: String,
+    has_content: bool,
+    refusal: String,
+    has_refusal: bool,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+}
+
+impl StreamAccumulator {
+    fn push_data(
+        &mut self,
+        data: &str,
+        on_event: &mut impl FnMut(StreamEvent),
+    ) -> Result<(), ModelError> {
+        let chunk: WireStreamChunk =
+            serde_json::from_str(data).map_err(ModelError::InvalidResponse)?;
+
+        if let Some(error) = chunk.error {
+            return Err(ModelError::Api {
+                status: 200,
+                message: error.message,
+            });
+        }
+
+        if let Some(usage) = chunk.usage {
+            self.usage = Some(Usage {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+            });
+        }
+
+        // OpenAI sends a final usage-only chunk with `choices: []`; that is
+        // valid in streaming mode and must not be treated as `NoChoices`.
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Ok(());
+        };
+        self.saw_choice = true;
+
+        if let Some(content) = choice.delta.content {
+            self.has_content = true;
+            if !content.is_empty() {
+                self.content.push_str(&content);
+                on_event(StreamEvent::TextDelta(content));
+            }
+        }
+
+        if let Some(refusal) = choice.delta.refusal {
+            self.has_refusal = true;
+            self.refusal.push_str(&refusal);
+        }
+
+        if let Some(deltas) = choice.delta.tool_calls {
+            for delta in deltas {
+                let entry = self.tool_calls.entry(delta.index).or_default();
+                if let Some(id) = delta.id {
+                    entry.id.push_str(&id);
+                }
+                if let Some(function) = delta.function {
+                    if let Some(name) = function.name {
+                        entry.name.push_str(&name);
+                    }
+                    if let Some(arguments) = function.arguments {
+                        entry.arguments.push_str(&arguments);
+                    }
+                }
+            }
+        }
+
+        if choice.finish_reason.is_some() {
+            self.finish_reason = choice.finish_reason;
+        }
+
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Completion, ModelError> {
+        if !self.saw_choice {
+            return Err(ModelError::NoChoices);
+        }
+
+        let mut tool_calls = Vec::with_capacity(self.tool_calls.len());
+        for call in self.tool_calls.into_values() {
+            if call.id.is_empty() {
+                return Err(invalid_response_message("streaming tool call missing id"));
+            }
+            if call.name.is_empty() {
+                return Err(invalid_response_message(
+                    "streaming tool call missing function name",
+                ));
+            }
+            tool_calls.push(ToolCall {
+                id: call.id,
+                name: call.name,
+                arguments: ToolArguments::parse(&call.arguments),
+            });
+        }
+
+        build_completion(
+            self.has_content.then_some(self.content),
+            self.has_refusal.then_some(self.refusal),
+            tool_calls,
+            self.finish_reason,
+            self.usage,
+        )
+    }
+}
+
+fn invalid_response_message(message: impl std::fmt::Display) -> ModelError {
+    ModelError::InvalidResponse(serde::de::Error::custom(message))
+}
+
 /// Parses a successful response body, taking the first choice as the reply.
 ///
 /// We never request more than one choice, so the first is the only one.
@@ -337,17 +556,37 @@ fn parse_completion(body: &str) -> Result<Completion, ModelError> {
         })
         .collect();
 
-    let content = match (choice.message.content, choice.message.refusal) {
-        (Some(content), _) => Some(content),
+    build_completion(
+        choice.message.content,
+        choice.message.refusal,
+        tool_calls,
+        choice.finish_reason,
+        response.usage.map(|usage| Usage {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+        }),
+    )
+}
+
+/// Shared reply assembly rules for both non-streaming and streaming responses.
+fn build_completion(
+    content: Option<String>,
+    refusal: Option<String>,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+) -> Result<Completion, ModelError> {
+    let content = match (content, refusal) {
+        (Some(content), _) if !content.is_empty() => Some(content),
         // A reply made only of tool calls has no text; that is not a refusal.
-        (None, _) if !tool_calls.is_empty() => None,
-        (None, Some(refusal)) => return Err(ModelError::Refused(refusal)),
+        (_, _) if !tool_calls.is_empty() => None,
+        (_, Some(refusal)) => return Err(ModelError::Refused(refusal)),
         // An empty reply with no refusal is legal (e.g. cut off immediately by
         // the token limit); the finish reason tells the caller why.
-        (None, None) => None,
+        (content, None) => content,
     };
 
-    let mut finish_reason = parse_finish_reason(choice.finish_reason);
+    let mut finish_reason = parse_finish_reason(finish_reason);
     // Quirk: several OpenAI-compatible servers (Ollama, vLLM, ...) report
     // "stop" even when the model asked for tools. The presence of tool calls is
     // the reliable signal, so normalize it. A `length` cutoff is kept as is,
@@ -362,10 +601,7 @@ fn parse_completion(body: &str) -> Result<Completion, ModelError> {
             tool_calls,
         },
         finish_reason,
-        usage: response.usage.map(|usage| Usage {
-            prompt_tokens: usage.prompt_tokens,
-            completion_tokens: usage.completion_tokens,
-        }),
+        usage,
     })
 }
 
@@ -398,7 +634,7 @@ mod tests {
     fn serializes_messages_and_omits_unset_options() {
         let request =
             CompletionRequest::new(vec![Message::system("be brief"), Message::user("hi")]);
-        let body = serde_json::to_value(WireRequest::new("gpt-test", &request)).unwrap();
+        let body = serde_json::to_value(WireRequest::new("gpt-test", &request, false)).unwrap();
         assert_eq!(
             body,
             json!({
@@ -421,7 +657,7 @@ mod tests {
             top_k: Some(40),
             tools: Vec::new(),
         };
-        let body = serde_json::to_value(WireRequest::new("gpt-test", &request)).unwrap();
+        let body = serde_json::to_value(WireRequest::new("gpt-test", &request, false)).unwrap();
         assert_eq!(body["max_completion_tokens"], 16);
         assert_eq!(body["temperature"], 0.5);
         assert_eq!(body["top_p"], 0.9);
@@ -594,7 +830,7 @@ mod tests {
             tools: vec![weather_tool()],
             ..sample_request()
         };
-        let body = serde_json::to_value(WireRequest::new("m", &request)).unwrap();
+        let body = serde_json::to_value(WireRequest::new("m", &request, false)).unwrap();
         assert_eq!(
             body["tools"],
             json!([{
@@ -614,7 +850,7 @@ mod tests {
 
     #[test]
     fn omits_tools_when_none_are_offered() {
-        let body = serde_json::to_value(WireRequest::new("m", &sample_request())).unwrap();
+        let body = serde_json::to_value(WireRequest::new("m", &sample_request(), false)).unwrap();
         assert!(body.get("tools").is_none());
     }
 
@@ -634,7 +870,7 @@ mod tests {
             .into(),
             Message::tool("call_1", "sunny"),
         ]);
-        let body = serde_json::to_value(WireRequest::new("m", &request)).unwrap();
+        let body = serde_json::to_value(WireRequest::new("m", &request, false)).unwrap();
         assert_eq!(
             body["messages"],
             json!([
@@ -663,7 +899,7 @@ mod tests {
             }
             .into(),
         ]);
-        let body = serde_json::to_value(WireRequest::new("m", &request)).unwrap();
+        let body = serde_json::to_value(WireRequest::new("m", &request, false)).unwrap();
         assert_eq!(
             body["messages"][0]["tool_calls"][0]["function"]["arguments"],
             r#"{"city": "Par"#
@@ -775,7 +1011,7 @@ mod tests {
     #[test]
     fn posts_to_chat_completions_under_the_given_base_url() {
         let model = OpenAiCompatibleModel::new("http://localhost:11434/v1", "llama");
-        let http_request = model.build_request(&sample_request()).unwrap();
+        let http_request = model.build_request(&sample_request(), false).unwrap();
         assert_eq!(http_request.method(), reqwest::Method::POST);
         assert_eq!(
             http_request.url().as_str(),
@@ -786,14 +1022,14 @@ mod tests {
     #[test]
     fn trims_trailing_slash_from_base_url() {
         let model = OpenAiCompatibleModel::new("http://localhost:11434/v1/", "llama");
-        let http_request = model.build_request(&sample_request()).unwrap();
+        let http_request = model.build_request(&sample_request(), false).unwrap();
         assert_eq!(http_request.url().path(), "/v1/chat/completions");
     }
 
     #[test]
     fn sends_no_authorization_header_without_an_api_key() {
         let model = OpenAiCompatibleModel::new("http://localhost:11434/v1", "llama");
-        let http_request = model.build_request(&sample_request()).unwrap();
+        let http_request = model.build_request(&sample_request(), false).unwrap();
         assert!(http_request.headers().get("authorization").is_none());
     }
 
@@ -801,16 +1037,256 @@ mod tests {
     fn sends_api_key_as_bearer_token() {
         let model =
             OpenAiCompatibleModel::new("https://example.test/v1", "m").with_api_key("secret");
-        let http_request = model.build_request(&sample_request()).unwrap();
+        let http_request = model.build_request(&sample_request(), false).unwrap();
         assert_eq!(http_request.headers()["authorization"], "Bearer secret");
     }
 
     #[test]
     fn sends_the_configured_model_name_in_the_body() {
         let model = OpenAiCompatibleModel::new("https://example.test/v1", "my-model");
-        let http_request = model.build_request(&sample_request()).unwrap();
+        let http_request = model.build_request(&sample_request(), false).unwrap();
         let body: serde_json::Value =
             serde_json::from_slice(http_request.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(body["model"], "my-model");
+    }
+
+    #[test]
+    fn serializes_stream_true_only_when_streaming() {
+        let non_stream =
+            serde_json::to_value(WireRequest::new("m", &sample_request(), false)).unwrap();
+        assert!(non_stream.get("stream").is_none());
+
+        let stream = serde_json::to_value(WireRequest::new("m", &sample_request(), true)).unwrap();
+        assert_eq!(stream["stream"], true);
+    }
+
+    #[test]
+    fn stream_accumulates_text_deltas_and_emits_events_in_order() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut events = Vec::new();
+        let mut emit = |event| events.push(event);
+
+        for data in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"content":"Ol"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"content":"á!"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+        ] {
+            accumulator.push_data(data, &mut emit).unwrap();
+        }
+
+        let completion = accumulator.finish().unwrap();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta("Ol".to_owned()),
+                StreamEvent::TextDelta("á!".to_owned()),
+            ]
+        );
+        assert_eq!(completion.message, AssistantMessage::from_text("Olá!"));
+        assert_eq!(completion.finish_reason, FinishReason::Stop);
+        assert_eq!(
+            completion.usage,
+            Some(Usage {
+                prompt_tokens: 5,
+                completion_tokens: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn stream_reassembles_fragmented_tool_calls_by_index() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut emit = |_| {};
+
+        for data in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"b","arguments":"{\"y\":"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"a","arguments":"{\"x\":"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":"stop"}]}"#,
+        ] {
+            accumulator.push_data(data, &mut emit).unwrap();
+        }
+
+        let completion = accumulator.finish().unwrap();
+        assert_eq!(completion.message.content, None);
+        assert_eq!(completion.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(completion.message.tool_calls.len(), 2);
+        assert_eq!(completion.message.tool_calls[0].id, "call_1");
+        assert_eq!(
+            completion.message.tool_calls[0].arguments,
+            ToolArguments::parse(r#"{"x":1}"#)
+        );
+        assert_eq!(completion.message.tool_calls[1].id, "call_2");
+        assert_eq!(
+            completion.message.tool_calls[1].arguments,
+            ToolArguments::parse(r#"{"y":2}"#)
+        );
+    }
+
+    #[test]
+    fn stream_keeps_length_finish_reason_and_invalid_tool_arguments() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut emit = |_| {};
+
+        accumulator
+            .push_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"t","arguments":"{\"x\":"}}]},"finish_reason":"length"}]}"#,
+                &mut emit,
+            )
+            .unwrap();
+
+        let completion = accumulator.finish().unwrap();
+        assert_eq!(completion.finish_reason, FinishReason::Length);
+        assert!(matches!(
+            completion.message.tool_calls[0].arguments,
+            ToolArguments::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn stream_returns_refusal_when_only_refusal_deltas_arrive() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut emit = |_| {};
+
+        for data in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"cannot "},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"help"},"finish_reason":"stop"}]}"#,
+        ] {
+            accumulator.push_data(data, &mut emit).unwrap();
+        }
+
+        assert!(matches!(
+            accumulator.finish(),
+            Err(ModelError::Refused(reason)) if reason == "cannot help"
+        ));
+    }
+
+    #[test]
+    fn stream_returns_invalid_response_when_tool_call_has_no_id_or_name() {
+        let mut missing_id = StreamAccumulator::default();
+        let mut emit = |_| {};
+        missing_id
+            .push_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"t","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+                &mut emit,
+            )
+            .unwrap();
+        assert!(matches!(
+            missing_id.finish(),
+            Err(ModelError::InvalidResponse(_))
+        ));
+
+        let mut missing_name = StreamAccumulator::default();
+        missing_name
+            .push_data(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+                &mut emit,
+            )
+            .unwrap();
+        assert!(matches!(
+            missing_name.finish(),
+            Err(ModelError::InvalidResponse(_))
+        ));
+    }
+
+    fn spawn_single_response_server(raw_response: String) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request_buf = [0u8; 4096];
+            let _ = socket.read(&mut request_buf);
+            let _ = socket.write_all(raw_response.as_bytes());
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn complete_stream_reads_sse_response_and_stops_at_done() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" ignored\"}}]}\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_single_response_server(response);
+        let model = OpenAiCompatibleModel::new(base_url, "test-model");
+
+        let mut events = Vec::new();
+        let completion = model
+            .complete_stream(&sample_request(), |event| events.push(event))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta("Hi ".to_owned()),
+                StreamEvent::TextDelta("there".to_owned()),
+            ]
+        );
+        assert_eq!(completion.message, AssistantMessage::from_text("Hi there"));
+        assert_eq!(completion.finish_reason, FinishReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_returns_api_error_for_non_success_status() {
+        let body = r#"{"error":{"message":"rate limited"}}"#;
+        let response = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_single_response_server(response);
+        let model = OpenAiCompatibleModel::new(base_url, "test-model");
+
+        let result = model.complete_stream(&sample_request(), |_| {}).await;
+        assert!(matches!(
+            result,
+            Err(ModelError::Api { status: 429, message }) if message == "rate limited"
+        ));
+    }
+
+    #[test]
+    fn stream_returns_no_choices_when_empty() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut emit = |_| {};
+        accumulator
+            .push_data(
+                r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":0}}"#,
+                &mut emit,
+            )
+            .unwrap();
+        assert!(matches!(accumulator.finish(), Err(ModelError::NoChoices)));
+    }
+
+    #[test]
+    fn stream_returns_api_error_for_inline_error_event() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut emit = |_| {};
+        let result = accumulator.push_data(r#"{"error":{"message":"overloaded"}}"#, &mut emit);
+        assert!(matches!(
+            result,
+            Err(ModelError::Api { status: 200, message }) if message == "overloaded"
+        ));
+    }
+
+    #[test]
+    fn stream_returns_invalid_response_for_malformed_json() {
+        let mut accumulator = StreamAccumulator::default();
+        let mut emit = |_| {};
+        assert!(matches!(
+            accumulator.push_data("not json", &mut emit),
+            Err(ModelError::InvalidResponse(_))
+        ));
     }
 }

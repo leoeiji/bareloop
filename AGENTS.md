@@ -141,6 +141,21 @@ Beyond the rules above, what "well commented" means here:
 
 Newest first. Each entry: date, decision, and why.
 
+- **2026-12-22** - Streaming at the model layer (`Model::complete_stream` and
+  `StreamEvent`). Exposed as a callback (`F: FnMut(StreamEvent) + Send`) that
+  still returns the assembled `Completion`, with a default implementation that
+  delegates to `complete` and emits the reply text once. `StreamEvent` starts
+  with a single variant (`TextDelta(String)`); tool calls are accumulated by
+  `index` and returned parsed in the final `Completion`. SSE parsing is built
+  from scratch in a private `model::providers::sse` module using byte chunks
+  from `reqwest::Response::chunk`, decoding UTF-8 only on complete `\n`-ended
+  lines so multibyte characters split across chunks stay intact. `stream: true`
+  is omitted from non-streaming requests; `stream_options` is not sent by
+  default so strict servers never reject it, though `usage` chunks (including
+  `choices: []`) are parsed if sent. *Why:* zero new dependencies, no
+  `tokio::spawn`/channel machinery, keeps SSE as a provider transport detail,
+  and reuses the existing `Completion` contract.
+
 - **2026-12-22** - Sampling controls (`top_p`, `top_k`) alongside the existing
   `temperature`. Kept as flat `Option` fields on both `CompletionRequest` and
   `AgentConfig` instead of introducing a new wrapper struct. `temperature` and
