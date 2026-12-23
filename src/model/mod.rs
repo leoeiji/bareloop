@@ -39,7 +39,9 @@ mod types;
 pub use error::ModelError;
 pub use tool::{ToolCall, ToolDefinition};
 pub use tool_arguments::ToolArguments;
-pub use types::{AssistantMessage, Completion, CompletionRequest, FinishReason, Message, Usage};
+pub use types::{
+    AssistantMessage, Completion, CompletionRequest, FinishReason, Message, StreamEvent, Usage,
+};
 
 use std::future::Future;
 
@@ -60,6 +62,38 @@ pub trait Model {
         &self,
         request: &CompletionRequest,
     ) -> impl Future<Output = Result<Completion, ModelError>> + Send;
+
+    /// Sends the conversation to the model and reports incremental updates as
+    /// they arrive, returning the assembled [`Completion`] at the end.
+    ///
+    /// The default implementation calls [`complete`](Self::complete) and emits
+    /// the reply text as a single [`StreamEvent::TextDelta`]. Adapters that
+    /// support provider streaming override it to deliver deltas as they are
+    /// generated.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ModelError`] if the request cannot be sent, the provider
+    /// rejects it, or the response stream cannot be understood.
+    fn complete_stream<F>(
+        &self,
+        request: &CompletionRequest,
+        mut on_event: F,
+    ) -> impl Future<Output = Result<Completion, ModelError>> + Send
+    where
+        F: FnMut(StreamEvent) + Send,
+    {
+        let future = self.complete(request);
+        async move {
+            let completion = future.await?;
+            if let Some(content) = &completion.message.content
+                && !content.is_empty()
+            {
+                on_event(StreamEvent::TextDelta(content.clone()));
+            }
+            Ok(completion)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -90,5 +124,17 @@ mod tests {
     async fn lets_callers_use_any_model_through_the_trait() {
         let reply = ask(&ShoutingModel, "hello").await.unwrap();
         assert_eq!(reply, "HELLO");
+    }
+
+    #[tokio::test]
+    async fn default_complete_stream_emits_the_reply_text_once() {
+        let request = CompletionRequest::new(vec![Message::user("hello")]);
+        let mut events = Vec::new();
+        let completion = ShoutingModel
+            .complete_stream(&request, |event| events.push(event))
+            .await
+            .unwrap();
+        assert_eq!(completion.message.text(), "HELLO");
+        assert_eq!(events, vec![StreamEvent::TextDelta("HELLO".to_owned())]);
     }
 }

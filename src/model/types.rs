@@ -188,6 +188,13 @@ pub struct Completion {
     pub usage: Option<Usage>,
 }
 
+/// An incremental update produced while a model is generating a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// A new piece of generated text, appended to what came before.
+    TextDelta(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
